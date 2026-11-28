@@ -677,7 +677,15 @@ int send_file(const int client_fd, const char *path) {
     char *save = NULL, *part = strtok_r(relative, "/", &save);
     while (part) {
         char *next = strtok_r(NULL, "/", &save);
-        if (!*part || !strcmp(part, ".") || !strcmp(part, "..")) { close(dirfd); return 0; }
+        /* CGI and shell sources are never static assets. Block the entire
+         * CGI tree as well as script extensions outside it, irrespective of
+         * case. Percent-encoded paths were rejected before splitting. */
+        const char *ext = strrchr(part, '.');
+        if (!*part || !strcmp(part, ".") || !strcmp(part, "..") ||
+            !strcasecmp(part, "cgi-bin") ||
+            (ext && (!strcasecmp(ext, ".cgi") || !strcasecmp(ext, ".sh")))) {
+            close(dirfd); return 0;
+        }
         if (next) {
             int child = openat(dirfd, part, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
             close(dirfd);

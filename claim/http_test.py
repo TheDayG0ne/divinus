@@ -21,6 +21,12 @@ shadow.write_text(original)
 (root / 'www').mkdir()
 (root / 'www/index.html').write_text('external webui')
 (root / 'www/app.js').write_text('console.log(1)')
+(root / 'www/cgi-bin/p').mkdir(parents=True)
+(root / 'www/cgi-bin/status.cgi').write_text('CGI SOURCE SECRET')
+(root / 'www/cgi-bin/p/common.sh').write_text('SHELL SOURCE SECRET')
+(root / 'www/cgi-bin/p/template').write_text('TEMPLATE SOURCE SECRET')
+(root / 'www/script.CGI').write_text('CGI SOURCE SECRET')
+(root / 'www/template.Sh').write_text('SHELL SOURCE SECRET')
 (root / 'cameras.manifest').write_text('slot=1 rtsp_port=555\nslot=2 rtsp_port=556\n')
 (root / 'cameras.manifest').chmod(0o600)
 (root / 'outside.txt').write_text('outside')
@@ -129,6 +135,15 @@ try:
     shadow.write_text(saved_shadow)
     assert request('GET', '/')[1] == b'external webui'
     assert request('GET', '/app.js')[1] == b'console.log(1)'
+    for path in ('/cgi-bin/status.cgi', '/cgi-bin/p/common.sh',
+                 '/cgi-bin/p/template', '/script.CGI', '/template.Sh',
+                 '/cgi-bin/status.cgi?x=1', '/cgi%2dbin/status.cgi',
+                 '/cgi-bin%2fp%2ftemplate', '/script%2eCGI',
+                 '/template%252eSh', '/cgi-bin/%00status.cgi'):
+        for method in ('GET', 'POST'):
+            status, body = request(method, path)
+            assert status != 200 and b'SOURCE SECRET' not in body, (method, path, status)
+    assert request('GET', '/cgi-bin/status.cgi', headers={'Authorization': ''})[0] == 401
     assert request('GET', '/missing.js')[0] == 400
     try:
         traversal_status = request('GET', '/../outside.txt')[0]
