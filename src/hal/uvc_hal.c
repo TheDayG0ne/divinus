@@ -6,10 +6,13 @@
 #include <sys/mman.h>
 #include <sys/poll.h>
 #include <errno.h>
+#include <time.h>
 
 #define UVC_BUFS 4
 struct uvc_buf { void *data; size_t len; };
 static int fd = -1, width, height, streaming;
+static unsigned char *test_frame;
+static uint64_t test_sequence;
 /* Device state is protected by mtx; only the video thread opens it. */
 static int pipeline_active, capture_requested;
 static unsigned int buf_count;
@@ -24,7 +27,8 @@ int (*uvc_vid_cb)(char, hal_vidstream*);
 
 static int ctl(unsigned long req, void *arg) { int r; do r=ioctl(fd,req,arg); while(r<0 && errno==EINTR); return r; }
 static void close_device(void) {
-    if (fd < 0) return;
+    free(test_frame); test_frame=NULL;
+    if (fd < 0) { uvc_encoder_destroy(encoder); encoder=NULL; free(last); last=NULL; last_len=0; return; }
     if (streaming) { enum v4l2_buf_type t=V4L2_BUF_TYPE_VIDEO_CAPTURE; ctl(VIDIOC_STREAMOFF,&t); streaming=0; }
     for (int i=0;i<UVC_BUFS;i++) if (bufs[i].data) { munmap(bufs[i].data,bufs[i].len); bufs[i].data=NULL; bufs[i].len=0; }
     close(fd); fd=-1; buf_count=0; uvc_encoder_destroy(encoder); encoder=NULL; free(last); last=NULL; last_len=0;
@@ -36,6 +40,16 @@ void uvc_system_deinit(void) { }
 /* Called with mtx held by the capture thread. */
 static int open_device(void) {
     short w = 1280, h = 720;
+    const char *synthetic=getenv("DIVINUS_TEST_VIDEO");
+    if (synthetic && !strcmp(synthetic,"1")) {
+        width=640; height=480; fps=30; pixel_format=V4L2_PIX_FMT_YUYV; input_stride=width*2;
+        test_frame=malloc((size_t)input_stride*height);
+        encoder=uvc_encoder_create(width,height,fps,2000000,fps*2,pixel_format,input_stride);
+        if (!test_frame || !encoder) { close_device(); return -1; }
+        test_sequence=0;
+        fprintf(stderr,"Divinus: synthetic TEST video enabled (not a physical camera)\n");
+        return 0;
+    }
     const char *path=getenv("UVC_DEVICE"); if(!path||!*path) path="/dev/video0";
     fd=open(path,O_RDWR|O_NONBLOCK); if(fd<0) return -1;
     struct v4l2_capability cap; memset(&cap,0,sizeof(cap));
@@ -77,30 +91,47 @@ void *uvc_video_thread(void){
     while(keepRunning){
         pthread_mutex_lock(&mtx);
         if (!pipeline_active || !capture_requested) { pthread_mutex_unlock(&mtx); usleep(250000); continue; }
-        if (fd<0) {
+        if (fd<0 && !test_frame) {
             if (open_device()<0) { pthread_mutex_unlock(&mtx); usleep(1000000); continue; }
-            enum v4l2_buf_type t=V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            if (ctl(VIDIOC_STREAMON,&t)<0) { close_device(); pthread_mutex_unlock(&mtx); usleep(1000000); continue; }
-            streaming=1;
+            if (!test_frame) {
+                enum v4l2_buf_type t=V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                if (ctl(VIDIOC_STREAMON,&t)<0) { close_device(); pthread_mutex_unlock(&mtx); usleep(1000000); continue; }
+                streaming=1;
+            }
         }
+        struct v4l2_buffer b; memset(&b,0,sizeof(b));
+        if (test_frame) {
+            struct timespec now; clock_gettime(CLOCK_MONOTONIC,&now);
+            b.timestamp.tv_sec=now.tv_sec; b.timestamp.tv_usec=now.tv_nsec/1000;
+            b.bytesused=(unsigned int)((size_t)input_stride*height);
+            /* Moving luminance bars make a synthetic stream unmistakable and observable. */
+            for (int y=0;y<height;y++) for (int x=0;x<width;x+=2) {
+                size_t p=(size_t)y*input_stride+x*2;
+                unsigned char l=(unsigned char)(32+(((x+(int)(test_sequence%256)*4)/80)%2)*180);
+                test_frame[p]=l; test_frame[p+1]=128; test_frame[p+2]=l; test_frame[p+3]=128;
+            }
+            test_sequence++;
+        } else {
         struct pollfd p={fd,POLLIN,0};
         int ready=poll(&p,1,250);
         if (ready<0 && errno==EINTR) { pthread_mutex_unlock(&mtx); continue; }
         if (ready<0 || (ready>0 && (p.revents&(POLLERR|POLLHUP|POLLNVAL)))) { close_device(); pthread_mutex_unlock(&mtx); usleep(1000000); continue; }
         if (ready==0 || !(p.revents&POLLIN)) { pthread_mutex_unlock(&mtx); continue; }
-        struct v4l2_buffer b; memset(&b,0,sizeof(b));b.type=V4L2_BUF_TYPE_VIDEO_CAPTURE;b.memory=V4L2_MEMORY_MMAP;
+        b.type=V4L2_BUF_TYPE_VIDEO_CAPTURE;b.memory=V4L2_MEMORY_MMAP;
         if(ctl(VIDIOC_DQBUF,&b)<0) { if(errno!=EAGAIN) close_device(); pthread_mutex_unlock(&mtx); continue; }
         if (b.index >= buf_count || b.bytesused > bufs[b.index].len) { close_device(); pthread_mutex_unlock(&mtx); continue; }
-        unsigned char *frame = bufs[b.index].data;
+        }
+        int synthetic_frame = test_frame != NULL;
+        unsigned char *frame = synthetic_frame ? test_frame : bufs[b.index].data;
         unsigned char *encoded=NULL; size_t encoded_len=0;
         if (pixel_format == V4L2_PIX_FMT_MJPEG) {
             unsigned char *n=realloc(last,b.bytesused); if(n){last=n;memcpy(last,frame,b.bytesused);last_len=b.bytesused;}
         }
-        if (uvc_encoder_encode(encoder,frame,b.bytesused,(uint64_t)b.timestamp.tv_sec*1000000+b.timestamp.tv_usec,(const unsigned char **)&encoded,&encoded_len)<0) { if(ctl(VIDIOC_QBUF,&b)<0) close_device(); pthread_mutex_unlock(&mtx); continue; }
+        if (uvc_encoder_encode(encoder,frame,b.bytesused,(uint64_t)b.timestamp.tv_sec*1000000+b.timestamp.tv_usec,(const unsigned char **)&encoded,&encoded_len)<0) { if(!synthetic_frame && ctl(VIDIOC_QBUF,&b)<0) close_device(); pthread_mutex_unlock(&mtx); if(synthetic_frame) usleep(33333); continue; }
         unsigned char *callback_frame=malloc(encoded_len);
-        if (!callback_frame) { if(ctl(VIDIOC_QBUF,&b)<0) close_device(); pthread_mutex_unlock(&mtx); continue; }
+        if (!callback_frame) { if(!synthetic_frame && ctl(VIDIOC_QBUF,&b)<0) close_device(); pthread_mutex_unlock(&mtx); if(synthetic_frame) usleep(33333); continue; }
         memcpy(callback_frame,encoded,encoded_len);
-        if(ctl(VIDIOC_QBUF,&b)<0) close_device();
+        if(!synthetic_frame && ctl(VIDIOC_QBUF,&b)<0) close_device();
         pthread_mutex_unlock(&mtx);
         for (size_t pos=0; pos+3<encoded_len;) {
             size_t start=pos, sc=0;
@@ -120,5 +151,6 @@ void *uvc_video_thread(void){
             pos=end;
         }
         free(callback_frame);
+        if (synthetic_frame) usleep(33333);
     } return NULL;
 }
